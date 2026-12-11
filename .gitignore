@@ -1,0 +1,15 @@
+# Lab state, results and anything kept only on this machine
+.lab_data/
+.local/
+RESULTS.md
+blog/
+evidence/
+
+# Build and tool output
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+app/build/
+app/.gradle/
+.DS_Store

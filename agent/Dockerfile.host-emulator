@@ -1,0 +1,23 @@
+# Variant agent: AWS Emulator as a native process next to dockerd; compose runs only Kafka, Redis and the test runner.
+# Amazon Linux 2023 because the emulator ships as a glibc RPM (the dind image is Alpine/musl). The Docker engine, CLI
+# and compose plugin are the static binaries from the same docker:dind image the default agent uses, and docker-init
+# (tini) is PID 1. Build context: the repository root.
+FROM public.ecr.aws/docker/library/docker:29.1.1-dind AS docker
+
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023
+ARG TARGETARCH
+ARG EMU_RPM_ARCH
+ARG EMU_CHANNEL=LTS/latest
+RUN arch="${EMU_RPM_ARCH:-$([ "$TARGETARCH" = arm64 ] && echo aarch64 || echo x86_64)}" \
+    && dnf install -y --setopt=install_weak_deps=False python3 iptables-nft iproute procps-ng findutils util-linux e2fsprogs xfsprogs pigz \
+      "https://downloads.aws.com/aws-emulator/packages/aws-emulator/${EMU_CHANNEL}/aws-emulator-${arch}.rpm" \
+    && dnf clean all && rm -rf /var/cache/dnf
+COPY --from=docker /usr/local/bin/ /usr/local/bin/
+COPY --from=docker /usr/local/libexec/docker/cli-plugins/ /usr/local/libexec/docker/cli-plugins/
+COPY app/build.gradle.kts app/settings.gradle.kts /opt/lab/app/
+COPY app/src /opt/lab/app/src
+COPY compose /opt/lab/compose
+COPY agent/agent.py /opt/agent/agent.py
+ENV LAB_MODE=host-emulator
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/docker-init", "--", "python3", "/opt/agent/agent.py"]
