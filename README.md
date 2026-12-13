@@ -1,18 +1,20 @@
 # Backend Integration Tests with docker compose and AWS Emulator on AgentCore Runtime Instances
 
-Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에이전트 세션 안에서 Docker 엔진을 실행하고, `docker compose`로 Kafka·Redis·[AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/what-is-service.html)를 띄워 Java 백엔드 서비스의 엔드 투 엔드 통합 테스트를 돌리는 예제입니다.
+Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에이전트 세션 안에서 Docker 엔진을 실행하고, 백엔드 서비스가 의존하는 오픈 소스 미들웨어와 AWS 관리형 서비스를 `docker compose`로 함께 띄워 엔드 투 엔드 통합 테스트를 돌리는 예제입니다. 컨테이너 이미지가 있는 오픈 소스 의존성(메시지 브로커, 캐시, 데이터베이스, 검색 엔진 등)은 compose 서비스로 그대로 띄우고, 컨테이너로 띄울 수 없는 AWS 관리형 서비스는 [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/what-is-service.html)가 대신합니다.
+
+예제로는 Kafka와 Redis를 쓰는 Java 주문 서비스를 골랐습니다. Kafka와 Redis 자체가 목적은 아니며, compose 파일의 서비스만 바꾸면 PostgreSQL, MySQL, RabbitMQ, OpenSearch 같은 다른 오픈 소스 의존성에도 같은 구성을 쓸 수 있습니다.
 
 에이전트 런타임의 `capacityProviderConfiguration.operatingSystemConfiguration.linux.privilegeMode`를 `PRIVILEGED`로 지정하면 에이전트 컨테이너가 `docker run --privileged`와 같은 권한으로 실행되어, 에이전트가 자기 세션 안에서 컨테이너 엔진을 운영할 수 있습니다([개발자 안내서](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-instances-privilege-mode.html)). AWS 관리형 서비스는 AWS Emulator가 대신하므로 테스트에 AWS 계정의 실제 리소스가 필요 없습니다. 이 예제는 그 위에서 다음을 확인합니다.
 
 - `PRIVILEGED` 컨테이너 에이전트 안에서 dockerd 실행 (데이터는 capacity provider 볼륨, 유닉스 소켓만 사용)
-- 노트북에서 쓰는 compose 파일 그대로 Kafka, Redis, AWS Emulator를 띄우고 Gradle로 JUnit 통합 테스트 실행
+- 노트북에서 쓰는 compose 파일 그대로 오픈 소스 의존성(예제에서는 Kafka, Redis)과 AWS Emulator를 띄우고 Gradle로 JUnit 통합 테스트 실행
 - 애플리케이션 코드 변경 없이(엔드포인트 설정만으로) DynamoDB, S3, SQS, STS 호출을 AWS Emulator로 보내기
 - `STANDARD` 모드에서는 dockerd가 시작되지 않는 것, `PRIVILEGED` 세션에 `STANDARD` 에이전트가 붙지 못하는 것
 - 미리 빌드한 이미지, Gradle 캐시, 볼륨 처리량, 인스턴스 유형(Graviton 포함)에 따른 콜드 스타트 차이와 여러 세션 동시 실행
 
 ## 왜 AWS Emulator가 필요한가
 
-Kafka와 Redis는 컨테이너 이미지가 있어 compose로 띄우면 되지만, 애플리케이션이 호출하는 AWS 관리형 서비스(이 예제에서는 DynamoDB, S3, SQS)는 컨테이너로 띄울 수 없습니다. 통합 테스트에서 이 부분을 처리하는 방법은 보통 세 가지입니다.
+오픈 소스 의존성은 컨테이너 이미지가 있어 compose로 띄우면 되지만, 애플리케이션이 호출하는 AWS 관리형 서비스(이 예제에서는 DynamoDB, S3, SQS)는 컨테이너로 띄울 수 없습니다. 통합 테스트에서 이 부분을 처리하는 방법은 보통 세 가지입니다.
 
 - **실제 AWS 계정의 리소스를 쓰기**: 가장 정확하지만, 테스트 환경에 AWS 자격 증명이 들어가야 하고, 테스트마다 테이블·버킷·큐를 만들고 지워야 하며, 동시에 도는 테스트끼리 리소스 이름이 겹치지 않게 관리해야 합니다. 정리에 실패하면 비용과 잔여 리소스가 남습니다.
 - **목(mock)이나 서드파티 에뮬레이터 쓰기**: 빠르지만, 서비스가 실제로 돌려주는 오류와 동작을 직접 흉내 내야 하므로 실제 AWS와 어긋나기 쉽습니다.
@@ -37,7 +39,7 @@ Kafka와 Redis는 컨테이너 이미지가 있어 compose로 띄우면 되지�
 │   └── Dockerfile                # docker:dind + python3 + tini + app/ + compose/
 ├── app/                          # 테스트 대상 Java 17 서비스 (order-pipeline)와 JUnit 통합 테스트
 ├── compose/
-│   ├── docker-compose.yml        # Kafka, Redis, AWS Emulator, Gradle 테스트 러너
+│   ├── docker-compose.yml        # 예제 의존성(Kafka, Redis), AWS Emulator, Gradle 테스트 러너
 │   ├── aws-emulator/Dockerfile   # AWS Emulator 이미지 (RPM, 멀티 스테이지)
 │   └── test-runner/Dockerfile    # Gradle 의존성 캐시를 넣은 테스트 러너 이미지
 ├── tests/                        # AWS 없이 실행하는 에이전트와 lab.py 테스트
@@ -59,7 +61,7 @@ InvokeAgentRuntime / InvokeAgentRuntimeCommand (runtimeSessionId = S)
 └────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-테스트 대상 `order-pipeline`은 `POST /orders` 요청을 받아 Redis로 멱등성 키를 확인하고, DynamoDB에 주문을, S3에 영수증을 쓰고, Kafka에 `OrderPlaced` 이벤트를 발행합니다. 같은 프로세스의 워커가 이벤트를 소비해 DynamoDB 상태를 조건부 업데이트로 `FULFILLED`로 바꾸고, SQS로 알림을 보내고, Redis 캐시를 갱신합니다. 통합 테스트(`app/src/test`)는 전체 흐름, 멱등성, Kafka 재전송 시 중복 알림 방지, 동시 주문 25건, 입력 검증, AWS 오류 형태(`ConditionalCheckFailedException`, `ValidationException`, `NoSuchKey`, `QueueDoesNotExist`)를 확인합니다. 테스트는 `AWS_ENDPOINT_URL`이 설정되어 있고 STS가 에뮬레이터 계정 `000000000000`을 돌려줄 때만 실행되므로, 설정이 잘못되어도 실제 AWS 계정에 리소스를 만들지 않습니다.
+예제 서비스 `order-pipeline`은 `POST /orders` 요청을 받아 Redis로 멱등성 키를 확인하고, DynamoDB에 주문을, S3에 영수증을 쓰고, Kafka에 `OrderPlaced` 이벤트를 발행합니다. 같은 프로세스의 워커가 이벤트를 소비해 DynamoDB 상태를 조건부 업데이트로 `FULFILLED`로 바꾸고, SQS로 알림을 보내고, Redis 캐시를 갱신합니다. 통합 테스트(`app/src/test`)는 전체 흐름, 멱등성, Kafka 재전송 시 중복 알림 방지, 동시 주문 25건, 입력 검증, AWS 오류 형태(`ConditionalCheckFailedException`, `ValidationException`, `NoSuchKey`, `QueueDoesNotExist`)를 확인합니다. 테스트는 `AWS_ENDPOINT_URL`이 설정되어 있고 STS가 에뮬레이터 계정 `000000000000`을 돌려줄 때만 실행되므로, 설정이 잘못되어도 실제 AWS 계정에 리소스를 만들지 않습니다.
 
 `agent.py`는 정해진 동작(`diag`, `engine`, `emulator`, `registry_login`, `up`, `test`, `job`, `report`, `ps`, `logs`, `engine_log`, `down`)만 받고, 페이로드의 명령 문자열을 실행하지 않습니다. 서비스 이름, 작업 이름, 레지스트리 주소, 이미지 URI는 정해진 형식만 받아들입니다.
 
@@ -123,7 +125,7 @@ python lab.py cleanup
 
 - 인바운드 경로가 없습니다. 보안 그룹에 인바운드 규칙이 없고, Instances 에이전트에는 `InvokeAgentRuntime`으로만 닿습니다. dockerd는 TCP 리스너가 없고, 기본 compose 파일의 서비스는 포트를 게시하지 않습니다.
 - **인스턴스 메타데이터(IMDS)**: 에이전트 컨테이너(권한 모드와 관계없이)와 `network_mode: host` 컨테이너는 IMDSv2로 capacity provider 인스턴스 역할의 자격 증명을 받을 수 있었습니다. bridge 네트워크 컨테이너는 홉 제한으로 닿지 않았습니다. 그래서 `engine` 동작이 dockerd를 시작한 뒤 `iptables -I OUTPUT -d 169.254.169.254/32 -j REJECT`와 같은 규칙을 `DOCKER-USER` 체인에도 넣습니다(`LAB_BLOCK_IMDS=0`으로 끌 수 있음).
-- **Kafka JMX**: `apache/kafka` 이미지는 기본으로 인증 없는 JMX를 모든 주소에 엽니다. compose 파일에서 `KAFKA_JMX_OPTS=-Dcom.sun.management.jmxremote=false`로 끄고, Kafka는 항상 자기 네트워크 네임스페이스에서 실행합니다.
+- **의존성 이미지의 기본 설정**: 공개 이미지는 개발 편의를 위해 관리 포트를 열어 두는 경우가 있습니다. 예를 들어 `apache/kafka` 이미지는 기본으로 인증 없는 JMX를 모든 주소에 엽니다. 이 예제는 `KAFKA_JMX_OPTS=-Dcom.sun.management.jmxremote=false`로 끄고, 모든 의존성을 호스트 네트워크가 아닌 자기 네트워크 네임스페이스에서 실행합니다. 다른 의존성으로 바꿀 때도 같은 점을 확인하세요.
 - `PRIVILEGED` 에이전트는 인스턴스의 root입니다. 이미지에 넣은 신뢰할 수 있는 코드를 실행하는 테스트 러너에 쓰고, 신뢰할 수 없는 코드를 실행하려면 별도의 격리를 설계하세요. `InvokeAgentRuntimeCommand`도 에이전트와 같은 권한으로 실행되므로 호출할 수 있는 주체를 IAM으로 제한하세요.
 - 테스트 컨테이너에는 에뮬레이터가 실행마다 만드는 키만 들어가고, `AWS_EC2_METADATA_DISABLED=true`로 SDK가 IMDS에서 자격 증명을 찾지 않습니다. AWS Emulator는 IAM 정책을 AWS와 같은 방식으로 평가하지 않으므로 보안 테스트에는 쓰지 마세요.
 - AWS Emulator RPM은 빌드할 때 `downloads.aws.com`에서 HTTPS로 받으며, 이 예제는 GPG 서명을 확인하지 않습니다. 확인 절차는 [사용자 안내서](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-linux.html)에 있습니다.
