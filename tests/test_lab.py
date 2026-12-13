@@ -27,3 +27,11 @@ def test_steps_keeps_tail_only_on_failure():
     job = {"steps": [{"step": "pull", "rc": 0, "sec": 1.0, "tail": "x" * 2000}, {"step": "up_wait", "rc": 1, "sec": 2.0, "tail": "y" * 2000}]}
     out = lab.steps(job)
     assert "tail" not in out[0] and len(out[1]["tail"]) == 800
+
+
+def test_runtimes_pin_the_image_repository():
+    st = {"exec_role_arn": "arn:aws:iam::1:role/x", "repo": "123456789012.dkr.ecr.ap-northeast-2.amazonaws.com/bkcompose",
+          "capacity_providers": {"main": {"arn": "arn:cp"}}}
+    args = lab.runtime_args(st, "img", "main", "PRIVILEGED")
+    assert args["environmentVariables"] == {"LAB_IMAGE_REPO": st["repo"]}
+    assert args["capacityProviderConfiguration"]["operatingSystemConfiguration"] == {"linux": {"privilegeMode": "PRIVILEGED"}}

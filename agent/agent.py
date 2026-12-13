@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -30,8 +31,12 @@ DATA_ROOT = os.path.join(WORK, "docker")
 SOCK = "/var/run/docker.sock"
 SERVICES = ("kafka", "redis", "aws-emulator", "tests")
 PROJECT = "orders-it"
-ECR_REGISTRY = re.compile(r"^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com$")
+# The one ECR repository prebuilt images may come from, set by lab.py on the runtime (registry host/repository name).
+# Without it the agent accepts no registry_login, so a caller cannot point it at images from another account.
+IMAGE_REPO = os.environ.get("LAB_IMAGE_REPO", "")
+ECR_REPO = re.compile(r"(\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com)/([a-z0-9._/-]+)")
 IMAGES: dict = {}  # EMU_IMAGE / TEST_RUNNER_IMAGE for compose, set by up {"prebuilt": {...}} after registry_login
+ISOLATION: dict = {}  # result of the last isolation() call; up and test refuse to run unless it succeeded
 JOBS: dict[str, dict] = {}
 LOCK = threading.Lock()
 DOCKERD: dict = {}
@@ -112,7 +117,7 @@ def engine(_req):
             return {"ready": True, "wait_sec": round(time.monotonic() - DOCKERD.get("started", t), 2),
                     **{k: info.get(k) for k in ("ServerVersion", "Driver", "CgroupDriver", "CgroupVersion", "DockerRootDir",
                                                 "SecurityOptions", "NCPU", "MemTotal", "KernelVersion", "Warnings")},
-                    "listeners": listeners(), "metadata": block_metadata()}
+                    "listeners": listeners(), "isolation": isolation()}
         if DOCKERD.get("proc") and DOCKERD["proc"].poll() is not None:
             break
         time.sleep(0.5)
@@ -120,6 +125,7 @@ def engine(_req):
 
 
 CHAINS = ("OUTPUT", "DOCKER-USER")  # this namespace (agent, host-network containers); containers dockerd forwards
+METADATA_ENV = "AWS_EC2_METADATA_SERVICE_ENDPOINT"
 
 
 def metadata_targets(env=None):
@@ -132,33 +138,54 @@ def metadata_targets(env=None):
       the gateway itself is the default route and the source of AgentCore's own requests to this agent."""
     env = os.environ if env is None else env
     out = [("instance_imds", ["-d", "169.254.169.254/32"])]
-    m = re.match(r"^https?://(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})(?:/|$)", env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT", ""))
+    m = re.fullmatch(r"https?://(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})/?", env.get(METADATA_ENV, ""))
     if m:
         out.append(("execution_role_endpoint", ["-d", f"{m[1]}/32", "-p", "tcp", "--dport", m[2], "-m", "conntrack", "--ctstate", "NEW"]))
     return out
 
 
-def block_metadata():
-    """Reject connections to the credential sources above, for this agent and for every container it starts.
+def ensure_rule(binary, rule):
+    """Inserts the rule unless present, then checks that it is there (catches a failed insert or another backend)."""
+    if sh([binary, "-C", *rule], timeout=10)["rc"] == 0:
+        return "present"
+    r = sh([binary, "-I", *rule], timeout=10)
+    if r["rc"] != 0:
+        return f"failed: {r.get('err', '')[-200:]}"
+    return "added" if sh([binary, "-C", *rule], timeout=10)["rc"] == 0 else "failed: rule not found after insert"
 
-    This agent needs no AWS credentials of its own (ECR pulls use a token passed in registry_login), so nothing here
-    may read the instance role or the execution role. Set LAB_BLOCK_METADATA=0 to skip, for example in an image whose
-    agent code calls AWS with its execution role."""
+
+def isolation():
+    """Firewall rules that keep the code under test away from credentials and from this agent.
+
+    - Reject the credential sources from metadata_targets() for this agent and every container it starts. This agent
+      needs no AWS credentials of its own (ECR pulls use a token passed in registry_login).
+    - Reject connections from container networks to this agent's port 8080, so the code under test cannot call
+      actions such as down or registry_login itself.
+    - IPv6 instance metadata (fd00:ec2::254), best effort: it is reachable only if the instance enables it.
+
+    Fails closed: if AgentCore set AWS_EC2_METADATA_SERVICE_ENDPOINT but it cannot be parsed, or any IPv4 rule is
+    missing afterwards, `ok` is false and up and test refuse to run. LAB_BLOCK_METADATA=0 skips all of it."""
     if os.environ.get("LAB_BLOCK_METADATA", "1") == "0":
-        return {"blocked": False, "reason": "LAB_BLOCK_METADATA=0"}
-    out = {}
-    targets = metadata_targets()
-    for name, match in targets:
-        for chain in CHAINS:
-            rule = [chain, *match, "-j", "REJECT"]
-            if sh(["iptables", "-C", *rule], timeout=10)["rc"] == 0:
-                out[f"{name}/{chain}"] = "present"
-                continue
-            r = sh(["iptables", "-I", *rule], timeout=10)
-            out[f"{name}/{chain}"] = "added" if r["rc"] == 0 else f"failed: {r.get('err', '')[-200:]}"
-    out["blocked"] = all(v in ("added", "present") for v in out.values())
-    out["execution_role_endpoint_found"] = any(n == "execution_role_endpoint" for n, _ in targets)
+        out = {"ok": True, "skipped": "LAB_BLOCK_METADATA=0"}
+    else:
+        targets = metadata_targets()
+        out = {f"{name}/{chain}": ensure_rule("iptables", [chain, *match, "-j", "REJECT"]) for name, match in targets for chain in CHAINS}
+        for iface in ("docker0", "br-+"):
+            out[f"agent_port/{iface}"] = ensure_rule("iptables", ["INPUT", "-i", iface, "-p", "tcp", "--dport", "8080", "-j", "REJECT"])
+        endpoint_set = bool(os.environ.get(METADATA_ENV))
+        found = any(n == "execution_role_endpoint" for n, _ in targets)
+        out["execution_role_endpoint"] = "found" if found else ("unparsed" if endpoint_set else "not set (not on AgentCore)")
+        out["ipv6_instance_imds"] = {chain: ensure_rule("ip6tables", [chain, "-d", "fd00:ec2::254/128", "-j", "REJECT"]) for chain in CHAINS}
+        out["ok"] = all(v in ("added", "present") for k, v in out.items() if "/" in k) and (found or not endpoint_set)
+    with LOCK:
+        ISOLATION.clear()
+        ISOLATION.update(out)
     return out
+
+
+def isolated():
+    with LOCK:
+        return bool(ISOLATION.get("ok"))
 
 
 def listeners():
@@ -173,24 +200,37 @@ def listeners():
 
 
 def stage():
-    """Copy the baked project onto the volume (the test runner writes build/ there) and give it to uid 1000."""
-    shutil.copytree(SRC, RUN, dirs_exist_ok=True)
+    """Copy the baked project onto the volume (the test runner writes build/ there) and give it to uid 1000.
+
+    The previous copy is removed first: the test container can write to it, and copying over it as root would follow
+    any symbolic links it planted. shutil.rmtree does not follow links."""
+    if os.path.lexists(RUN):
+        if os.path.islink(RUN):
+            os.unlink(RUN)
+        else:
+            shutil.rmtree(RUN)
+    shutil.copytree(SRC, RUN, symlinks=True)
     for root, dirs, files in os.walk(RUN):
         for n in dirs + files:
             os.lchown(os.path.join(root, n), 1000, 1000)
     os.lchown(RUN, 1000, 1000)
 
 
-def run_steps(name, steps):
+def run_steps(name, steps, after=None):
+    """Runs the steps in a thread, stopping at the first failure; `after` runs in any case once they finish."""
     def go():
         env = compose_env()
-        for label, args, timeout in steps:
-            r = sh(args, timeout=timeout, env=env) if args else {"rc": 0, "sec": 0}
-            with LOCK:
-                JOBS[name]["steps"].append({"step": label, **{k: r.get(k) for k in ("rc", "sec")},
-                                            "tail": (r.get("out", "") + r.get("err", ""))[-1500:]})
-            if r["rc"] != 0:
-                break
+        try:
+            for label, args, timeout in steps:
+                r = sh(args, timeout=timeout, env=env) if args else {"rc": 0, "sec": 0}
+                with LOCK:
+                    JOBS[name]["steps"].append({"step": label, **{k: r.get(k) for k in ("rc", "sec")},
+                                                "tail": (r.get("out", "") + r.get("err", ""))[-1500:]})
+                if r["rc"] != 0:
+                    break
+        finally:
+            if after:
+                after()
         with LOCK:
             JOBS[name]["state"] = "exited"
             JOBS[name]["rc"] = JOBS[name]["steps"][-1]["rc"] if JOBS[name]["steps"] else 0
@@ -204,12 +244,23 @@ def run_steps(name, steps):
     return {"started": name}
 
 
+def image_repo():
+    """(registry host, repository) from LAB_IMAGE_REPO, or None when it is unset or not an ECR repository."""
+    m = ECR_REPO.fullmatch(IMAGE_REPO)
+    return (m[1], m[2]) if m else None
+
+
 def registry_login(req):
-    """docker login to one private ECR registry with a short-lived token the caller minted (from a pull-only role).
-    The token goes to dockerd's credential file only; it is never logged or returned."""
+    """docker login to the lab's own ECR registry with a short-lived token the caller minted from a pull-only role.
+
+    The token is never logged or returned. docker keeps it in the agent's /root/.docker/config.json until the `up`
+    that uses it finishes, which then logs out."""
+    repo = image_repo()
+    if not repo:
+        return {"error": "LAB_IMAGE_REPO is not set on this runtime; prebuilt images are disabled"}
     reg, token = req.get("registry"), req.get("token")
-    if not isinstance(reg, str) or not ECR_REGISTRY.match(reg) or not isinstance(token, str) or not 0 < len(token) < 10000:
-        return {"error": "registry must be an ECR registry host and token an ECR authorization token"}
+    if reg != repo[0] or not isinstance(token, str) or not 0 < len(token) < 10000:
+        return {"error": f"registry must be {repo[0]} and token an ECR authorization token"}
     if not engine_ready():
         return {"error": "engine not running; call engine first"}
     t = time.monotonic()
@@ -221,26 +272,35 @@ def registry_login(req):
 
 
 def prebuilt_images(req):
-    """Validates {"prebuilt": {"emulator": uri, "runner": uri}}: both must be in the registry registry_login used."""
+    """Validates {"prebuilt": {"emulator": uri, "runner": uri}}: both must be in LAB_IMAGE_REPO, after registry_login."""
     pb = req.get("prebuilt")
     if pb is None:
         return {}
-    reg = IMAGES.get("_registry")
-    if not reg:
+    repo = image_repo()
+    if not repo or IMAGES.get("_registry") != repo[0]:
         raise ValueError("prebuilt images need registry_login first")
+    allowed = re.compile(rf"{re.escape(repo[0])}/{re.escape(repo[1])}(:[A-Za-z0-9._-]{{1,128}}|@sha256:[0-9a-f]{{64}})")
     out = {}
     for key, env in (("emulator", "EMU_IMAGE"), ("runner", "TEST_RUNNER_IMAGE")):
         uri = (pb or {}).get(key)
         if uri is not None:
-            if not isinstance(uri, str) or not re.match(rf"^{re.escape(reg)}/[a-z0-9._/-]+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{{64}})$", uri):
-                raise ValueError(f"prebuilt.{key} must be an image in {reg}")
+            if not isinstance(uri, str) or not allowed.fullmatch(uri):
+                raise ValueError(f"prebuilt.{key} must be an image in {repo[0]}/{repo[1]}")
             out[env] = uri
     return out
+
+
+def logout():
+    reg = IMAGES.pop("_registry", None)
+    if reg:
+        sh(["docker", "logout", reg], timeout=30)
 
 
 def up(req):
     if not engine_ready():
         return {"error": "engine not running; call engine first"}
+    if not isolated():
+        return {"error": "isolation rules are not in place; see engine's isolation result"}
     try:
         chosen = prebuilt_images(req)
     except ValueError as e:
@@ -256,7 +316,7 @@ def up(req):
             ("pull", compose("--profile", "test", "pull", "kafka", "redis", "aws-emulator", "tests"), 900),
             ("up_wait", compose("up", "-d", "--wait", "--no-build", "kafka", "redis", "aws-emulator"), 600),
             ("emulator_version", compose("exec", "-T", "aws-emulator", "aws-emulator", "-v"), 60),
-        ])
+        ], after=logout)
     return run_steps("up", [
         ("pull", compose("--profile", "test", "pull", "--ignore-buildable", "kafka", "redis", "tests"), 900),
         ("build_emulator", compose("build", "aws-emulator"), 900),
@@ -268,7 +328,9 @@ def up(req):
 def test(_req):
     if not engine_ready():
         return {"error": "engine not running; call engine first"}
-    shutil.rmtree(os.path.join(RUN, "app", "build", "test-results"), ignore_errors=True)
+    if not isolated():
+        return {"error": "isolation rules are not in place; see engine's isolation result"}
+    shutil.rmtree(os.path.join(RUN, "app", "build", "test-results"), ignore_errors=True)  # refuses symbolic links
     return run_steps("test", [("gradle_test", compose("--profile", "test", "run", "--rm", "tests"), 1800)])
 
 
@@ -293,7 +355,16 @@ def report(_req):
     tests, totals = [], {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "time": 0.0}
     stdout = []
     for f in sorted(glob.glob(os.path.join(RUN, "app", "build", "test-results", "test", "*.xml"))):
-        s = ET.parse(f).getroot()
+        # The test container writes this directory: read only regular files, never through a link or a FIFO.
+        try:
+            fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 10 << 20:
+                continue
+            s = ET.fromstring(fh.read())
         for k in ("tests", "failures", "errors", "skipped"):
             totals[k] += int(s.get(k, 0))
         totals["time"] = round(totals["time"] + float(s.get("time", 0)), 3)

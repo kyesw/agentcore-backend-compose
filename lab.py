@@ -252,7 +252,9 @@ def runtime_args(st, image, cp_key, mode):
                                                # UpdateAgentRuntime replaces this block: always send privilegeMode.
                                                "operatingSystemConfiguration": {"linux": {"privilegeMode": mode}}},
                 lifecycleConfiguration={"idleRuntimeSessionTimeout": 900, "maxLifetime": 3600},
-                filesystemConfigurations=[{"capacityProviderVolume": {"volumeName": "work", "mountPath": "/mnt/work"}}])
+                filesystemConfigurations=[{"capacityProviderVolume": {"volumeName": "work", "mountPath": "/mnt/work"}}],
+                # The only repository the agent accepts prebuilt images (and registry_login) for.
+                environmentVariables={"LAB_IMAGE_REPO": st["repo"]})
 
 
 def put_runtime(st, ctl, key, image, cp_key, mode):
@@ -401,8 +403,12 @@ def flow(st, rt, session, *, prebuilt=False, test_runs=1, every=1, t0=None, keep
         d = call(st, rt, "diag", session)
         p["first_invoke_sec"], p["host"], p["diag"] = d["client_sec"], d["result"].get("hostname"), d["result"]
         e = call(st, rt, "engine", session)["result"]
-        p["engine"] = {k: e.get(k) for k in ("ready", "wait_sec", "Driver", "imds", "listeners", "log_tail")}
+        p["engine"] = {k: e.get(k) for k in ("ready", "wait_sec", "Driver", "isolation", "listeners", "log_tail")}
         if not e.get("ready"):
+            return p
+        if not (e.get("isolation") or {}).get("ok"):
+            p["error"] = f"isolation rules not in place: {e.get('isolation')}"
+            say(rt, p["error"])
             return p
         extra = {}
         if prebuilt:
