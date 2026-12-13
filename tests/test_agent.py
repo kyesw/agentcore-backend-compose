@@ -113,3 +113,25 @@ def test_prebuilt_needs_registry_login(monkeypatch):
     monkeypatch.delitem(agent.IMAGES, "_registry", raising=False)
     with pytest.raises(ValueError, match="registry_login first"):
         agent.prebuilt_images({"prebuilt": {"emulator": "x"}})
+
+
+def test_metadata_targets_cover_imds_and_execution_role_endpoint():
+    names = dict(agent.metadata_targets({"AWS_EC2_METADATA_SERVICE_ENDPOINT": "http://100.88.0.1:36197/"}))
+    assert names["instance_imds"] == ["-d", "169.254.169.254/32"]
+    assert names["execution_role_endpoint"] == ["-d", "100.88.0.1/32", "-p", "tcp", "--dport", "36197", "-m", "conntrack", "--ctstate", "NEW"]
+
+
+@pytest.mark.parametrize("endpoint", ["", "http://metadata.local:80/", "http://100.88.0.1/", "http://1.2.3.4:80; id/"])
+def test_metadata_targets_ignore_missing_or_odd_endpoint(endpoint):
+    assert [n for n, _ in agent.metadata_targets({"AWS_EC2_METADATA_SERVICE_ENDPOINT": endpoint})] == ["instance_imds"]
+
+
+def test_block_metadata_inserts_each_rule_in_both_chains(monkeypatch):
+    calls = []
+    monkeypatch.setenv("AWS_EC2_METADATA_SERVICE_ENDPOINT", "http://100.88.0.1:36197/")
+    monkeypatch.delenv("LAB_BLOCK_METADATA", raising=False)
+    monkeypatch.setattr(agent, "sh", lambda args, timeout=0: calls.append(args) or {"rc": 1 if args[1] == "-C" else 0})
+    out = agent.block_metadata()
+    inserted = [c for c in calls if c[1] == "-I"]
+    assert out["blocked"] and out["execution_role_endpoint_found"] and len(inserted) == 4
+    assert {c[2] for c in inserted} == {"OUTPUT", "DOCKER-USER"}

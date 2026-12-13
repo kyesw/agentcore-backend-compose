@@ -112,32 +112,52 @@ def engine(_req):
             return {"ready": True, "wait_sec": round(time.monotonic() - DOCKERD.get("started", t), 2),
                     **{k: info.get(k) for k in ("ServerVersion", "Driver", "CgroupDriver", "CgroupVersion", "DockerRootDir",
                                                 "SecurityOptions", "NCPU", "MemTotal", "KernelVersion", "Warnings")},
-                    "listeners": listeners(), "imds": block_imds()}
+                    "listeners": listeners(), "metadata": block_metadata()}
         if DOCKERD.get("proc") and DOCKERD["proc"].poll() is not None:
             break
         time.sleep(0.5)
     return {"ready": False, "exit": DOCKERD.get("proc") and DOCKERD["proc"].poll(), "log_tail": read(os.path.join(WORK, "dockerd.log"), 200000)[-3000:]}
 
 
-IMDS_RULES = (("OUTPUT",), ("DOCKER-USER",))  # agent + host-network containers; bridged containers
+CHAINS = ("OUTPUT", "DOCKER-USER")  # this namespace (agent, host-network containers); containers dockerd forwards
 
 
-def block_imds():
-    """Reject traffic to the instance metadata service from this namespace and from containers dockerd forwards.
+def metadata_targets(env=None):
+    """(name, iptables match) for every credential source a test container could reach.
 
-    Without it the agent and any network_mode: host container can read the capacity-provider instance role's
-    credentials over IMDSv2 (bridged containers are already stopped by the hop limit). Set LAB_BLOCK_IMDS=0 to skip."""
-    if os.environ.get("LAB_BLOCK_IMDS", "1") == "0":
-        return {"blocked": False, "reason": "LAB_BLOCK_IMDS=0"}
+    - The instance metadata service: the capacity-provider instance role (IMDSv2; the hop limit stops only bridged
+      containers).
+    - The agent runtime's own metadata endpoint, AWS_EC2_METADATA_SERVICE_ENDPOINT (a port on the default gateway): the
+      execution role. The hop limit does not apply to it. Only new connections to that one port are rejected, because
+      the gateway itself is the default route and the source of AgentCore's own requests to this agent."""
+    env = os.environ if env is None else env
+    out = [("instance_imds", ["-d", "169.254.169.254/32"])]
+    m = re.match(r"^https?://(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})(?:/|$)", env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT", ""))
+    if m:
+        out.append(("execution_role_endpoint", ["-d", f"{m[1]}/32", "-p", "tcp", "--dport", m[2], "-m", "conntrack", "--ctstate", "NEW"]))
+    return out
+
+
+def block_metadata():
+    """Reject connections to the credential sources above, for this agent and for every container it starts.
+
+    This agent needs no AWS credentials of its own (ECR pulls use a token passed in registry_login), so nothing here
+    may read the instance role or the execution role. Set LAB_BLOCK_METADATA=0 to skip, for example in an image whose
+    agent code calls AWS with its execution role."""
+    if os.environ.get("LAB_BLOCK_METADATA", "1") == "0":
+        return {"blocked": False, "reason": "LAB_BLOCK_METADATA=0"}
     out = {}
-    for (chain,) in IMDS_RULES:
-        rule = [chain, "-d", "169.254.169.254/32", "-j", "REJECT"]
-        if sh(["iptables", "-C", *rule], timeout=10)["rc"] != 0:
+    targets = metadata_targets()
+    for name, match in targets:
+        for chain in CHAINS:
+            rule = [chain, *match, "-j", "REJECT"]
+            if sh(["iptables", "-C", *rule], timeout=10)["rc"] == 0:
+                out[f"{name}/{chain}"] = "present"
+                continue
             r = sh(["iptables", "-I", *rule], timeout=10)
-            out[chain] = "added" if r["rc"] == 0 else f"failed: {r.get('err', '')[-200:]}"
-        else:
-            out[chain] = "present"
+            out[f"{name}/{chain}"] = "added" if r["rc"] == 0 else f"failed: {r.get('err', '')[-200:]}"
     out["blocked"] = all(v in ("added", "present") for v in out.values())
+    out["execution_role_endpoint_found"] = any(n == "execution_role_endpoint" for n, _ in targets)
     return out
 
 

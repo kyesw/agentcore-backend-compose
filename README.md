@@ -53,7 +53,7 @@ InvokeAgentRuntime / InvokeAgentRuntimeCommand (runtimeSessionId = S)
 ┌──────────── capacity provider (LINUX_X86_64 또는 LINUX_ARM64) ─────────────────────────────┐
 │  세션 S = EC2 인스턴스 1대, 보안 그룹 인바운드 없음, NAT 게이트웨이로 이미지 받기              │
 │  ┌──────────── compose 런타임 (PRIVILEGED) ─────────────────────────────────────────────┐ │
-│  │ agent.py ── dockerd (unix 소켓, --data-root=/mnt/work/docker, IMDS 차단 규칙)          │ │
+│  │ agent.py ── dockerd (unix 소켓, --data-root=/mnt/work/docker, 메타데이터 차단 규칙)          │ │
 │  │                └─ compose 프로젝트 orders-it                                           │ │
 │  │                     kafka   redis   aws-emulator ◄── tests (Gradle, 에뮬레이터 네임스페이스 공유) │ │
 │  └───────────────────────────────────────────────────────────────────────────────────────┘ │
@@ -123,11 +123,46 @@ python lab.py cleanup
 
 ## 보안 참고
 
-- 인바운드 경로가 없습니다. 보안 그룹에 인바운드 규칙이 없고, Instances 에이전트에는 `InvokeAgentRuntime`으로만 닿습니다. dockerd는 TCP 리스너가 없고, 기본 compose 파일의 서비스는 포트를 게시하지 않습니다.
-- **인스턴스 메타데이터(IMDS)**: 에이전트 컨테이너(권한 모드와 관계없이)와 `network_mode: host` 컨테이너는 IMDSv2로 capacity provider 인스턴스 역할의 자격 증명을 받을 수 있었습니다. bridge 네트워크 컨테이너는 홉 제한으로 닿지 않았습니다. 그래서 `engine` 동작이 dockerd를 시작한 뒤 `iptables -I OUTPUT -d 169.254.169.254/32 -j REJECT`와 같은 규칙을 `DOCKER-USER` 체인에도 넣습니다(`LAB_BLOCK_IMDS=0`으로 끌 수 있음).
-- **의존성 이미지의 기본 설정**: 공개 이미지는 개발 편의를 위해 관리 포트를 열어 두는 경우가 있습니다. 예를 들어 `apache/kafka` 이미지는 기본으로 인증 없는 JMX를 모든 주소에 엽니다. 이 예제는 `KAFKA_JMX_OPTS=-Dcom.sun.management.jmxremote=false`로 끄고, 모든 의존성을 호스트 네트워크가 아닌 자기 네트워크 네임스페이스에서 실행합니다. 다른 의존성으로 바꿀 때도 같은 점을 확인하세요.
-- `PRIVILEGED` 에이전트는 인스턴스의 root입니다. 이미지에 넣은 신뢰할 수 있는 코드를 실행하는 테스트 러너에 쓰고, 신뢰할 수 없는 코드를 실행하려면 별도의 격리를 설계하세요. `InvokeAgentRuntimeCommand`도 에이전트와 같은 권한으로 실행되므로 호출할 수 있는 주체를 IAM으로 제한하세요.
-- 테스트 컨테이너에는 에뮬레이터가 실행마다 만드는 키만 들어가고, `AWS_EC2_METADATA_DISABLED=true`로 SDK가 IMDS에서 자격 증명을 찾지 않습니다. AWS Emulator는 IAM 정책을 AWS와 같은 방식으로 평가하지 않으므로 보안 테스트에는 쓰지 마세요.
+### 격리 단위와 `PRIVILEGED`
+
+[보안 모델 문서](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-instances-security.html)에 따르면 Runtime Instances의 격리 단위는 세션이고, 세션 하나가 EC2 인스턴스 하나에 대응합니다. `PRIVILEGED` 세션에는 그 에이전트 하나만 실행되고, root 권한은 자기 인스턴스 안에서만 유효합니다. 다른 세션이나 AgentCore, 다른 계정에는 추가 권한이 생기지 않습니다.
+
+다만 그 인스턴스는 고객 계정과 VPC 안에 있습니다. 세션 안에서 도는 코드는 인스턴스에 있는 자격 증명을 읽고, VPC 안의 다른 리소스에 연결하고, NAT로 인터넷에 데이터를 보낼 수 있습니다. 위험은 다른 세션이 아니라 이 세 경로에서 생깁니다. 우리 팀이 작성한 코드만 실행한다면 위험이 작지만, 오염된 오픈 소스 의존성, AI 에이전트가 만든 코드, 외부 기여자의 PR처럼 모두 믿을 수 없는 코드가 섞이면 세 경로를 모두 막아야 합니다. 이 예제에서 root인 것은 `agent.py`와 dockerd뿐이고, 테스트 대상 코드(Gradle, JUnit)는 compose가 띄운 일반 컨테이너에서 uid 1000으로 실행됩니다.
+
+### 1. 자격 증명: 에이전트가 막습니다 (측정함)
+
+세션 안에서 닿을 수 있는 자격 증명은 두 가지였습니다.
+
+| 출처 | 내용 | 막기 전 | `engine` 이후 |
+|---|---|---|---|
+| 인스턴스 메타데이터 서비스(169.254.169.254) | capacity provider 인스턴스 역할 | 에이전트와 호스트 네트워크 컨테이너에서 받을 수 있음. bridge 컨테이너는 IMDSv2 홉 제한으로 닿지 않음 | 모두 차단 |
+| 런타임 메타데이터 엔드포인트(`AWS_EC2_METADATA_SERVICE_ENDPOINT`, 기본 게이트웨이의 세션별 포트) | 에이전트 런타임 **실행 역할** | 에이전트, bridge 컨테이너, 호스트 네트워크 컨테이너 모두 받을 수 있음(홉 제한이 적용되지 않음) | 모두 차단 |
+
+`engine` 동작은 dockerd가 준비된 직후 두 대상을 `OUTPUT`(에이전트와 호스트 네트워크 컨테이너)과 `DOCKER-USER`(dockerd가 전달하는 컨테이너) 체인에서 거부합니다. 기본 게이트웨이는 기본 경로이자 AgentCore가 에이전트에 보내는 요청의 출발지이므로, 게이트웨이 전체가 아니라 실행 역할 엔드포인트 포트로 가는 **새 연결만** 막습니다. 규칙을 넣은 뒤에도 DNS, HTTPS 아웃바운드, 에이전트 호출, 프라이빗 ECR 로그인, compose 스택과 테스트가 정상 동작했습니다. 이 에이전트는 자기 AWS 자격 증명이 필요 없으므로(ECR은 `registry_login`으로 받은 토큰을 씀) 둘 다 막을 수 있습니다. 에이전트 코드가 실행 역할로 AWS를 호출해야 하는 이미지라면 `LAB_BLOCK_METADATA=0`으로 끄고, 테스트 컨테이너 쪽(`DOCKER-USER`)만 막도록 바꾸세요.
+
+컨테이너를 탈출해 인스턴스 root를 얻은 코드는 이 규칙을 지울 수 있습니다. 그래서 마지막 방어선은 역할의 권한입니다. 실행 역할은 이 리포지토리의 이미지 받기와 로그 쓰기만 허용하고, 인스턴스 역할은 관리형 정책(`PutSystemLogEvents`)만 씁니다. 실행 역할에 테스트와 관계없는 권한을 주지 마세요.
+
+### 2. 데이터 유출: 아웃바운드를 제한하세요
+
+세션의 컨테이너는 NAT 게이트웨이로 인터넷 어디로든 연결할 수 있으므로, 테스트 중에 실행된 코드가 소스 코드나 테스트 데이터를 밖으로 보낼 수 있습니다. 이 예제는 아웃바운드를 제한하지 않습니다. 운영 환경에서는 다음 중 하나로 허용 목록을 두세요.
+
+- capacity provider 보안 그룹의 아웃바운드를 VPC 엔드포인트(ECR, S3)와 필요한 레지스트리로 좁히기
+- NAT 앞에 AWS Network Firewall을 두고 도메인 허용 목록 적용
+- 이미지는 ECR pull-through cache로 미러링해 외부 레지스트리로 나가는 연결을 없애기
+
+테스트 러너 이미지에 Gradle 의존성을 미리 넣어 두면(`compose/test-runner`), 테스트 컨테이너 자체는 인터넷이 없는 compose 네트워크(`internal: true`)에서도 실행할 수 있습니다.
+
+### 3. 내부 네트워크: 테스트 전용 네트워크와 계정을 쓰세요
+
+세션은 지정한 VPC와 서브넷 안에서 실행되므로, 같은 VPC의 데이터베이스나 내부 API에 연결할 수 있습니다. 운영 리소스로 가는 경로가 없는 테스트 전용 VPC나 서브넷에서 실행하고, 가장 확실하게는 테스트 전용 AWS 계정에서 SCP로 할 수 있는 일을 제한하세요. 그러면 최악의 경우에도 영향이 그 계정 안에 머뭅니다.
+
+### 그 밖의 참고
+
+- **인바운드 경로가 없습니다.** 보안 그룹에 인바운드 규칙이 없고, Instances 에이전트에는 `InvokeAgentRuntime`으로만 닿습니다. dockerd는 TCP 리스너가 없고, compose 서비스는 포트를 게시하지 않습니다.
+- **제어 평면 권한**: `PRIVILEGED`를 설정할 수 있는 `CreateAgentRuntime`·`UpdateAgentRuntime`과, 에이전트와 같은 root 권한으로 셸 명령을 실행하는 `InvokeAgentRuntimeCommand`는 파이프라인 역할에만 허용하고, CloudTrail로 `privilegeMode` 변경을 감시하세요.
+- **세션 ID**: 끝난 세션 ID로 다시 호출하면 이전 세션의 볼륨이 돌아오므로, 신뢰할 수 없는 코드를 실행할 때는 실행마다 새 세션 ID를 쓰세요.
+- **의존성 이미지의 기본 설정**: 공개 이미지는 개발 편의를 위해 관리 포트를 열어 두는 경우가 있습니다. 예를 들어 `apache/kafka` 이미지는 기본으로 인증 없는 JMX를 모든 주소에 엽니다. 이 예제는 `KAFKA_JMX_OPTS=-Dcom.sun.management.jmxremote=false`로 끄고, 모든 의존성을 자기 네트워크 네임스페이스에서 실행합니다. 다른 의존성으로 바꿀 때도 같은 점을 확인하세요.
+- 테스트 컨테이너에는 에뮬레이터가 실행마다 만드는 키만 들어가고, `AWS_EC2_METADATA_DISABLED=true`로 SDK가 메타데이터 서비스에서 자격 증명을 찾지 않습니다. AWS Emulator는 IAM 정책을 AWS와 같은 방식으로 평가하지 않으므로 권한 테스트에는 쓰지 마세요.
 - AWS Emulator RPM은 빌드할 때 `downloads.aws.com`에서 HTTPS로 받으며, 이 예제는 GPG 서명을 확인하지 않습니다. 확인 절차는 [사용자 안내서](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-linux.html)에 있습니다.
 
 ## 비용과 정리
