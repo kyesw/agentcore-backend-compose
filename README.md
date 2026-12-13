@@ -1,20 +1,20 @@
 # Backend Integration Tests with docker compose and AWS Emulator on AgentCore Runtime Instances
 
-Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에이전트 세션 안에서 Docker 엔진을 실행하고, 백엔드 서비스가 의존하는 오픈 소스 미들웨어와 AWS 관리형 서비스를 `docker compose`로 함께 띄워 엔드 투 엔드 통합 테스트를 돌리는 예제입니다. 컨테이너 이미지가 있는 오픈 소스 의존성(메시지 브로커, 캐시, 데이터베이스, 검색 엔진 등)은 compose 서비스로 그대로 띄우고, 컨테이너로 띄울 수 없는 AWS 관리형 서비스는 [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/what-is-service.html)가 대신합니다.
+Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에이전트 세션 안에서 Docker 엔진을 실행하고, 백엔드 서비스가 의존하는 오픈 소스 프로젝트와 AWS 관리형 서비스를 `docker compose`로 함께 띄워 엔드 투 엔드 통합 테스트를 돌리는 예제입니다. 컨테이너 이미지가 있는 오픈 소스 프로젝트(메시지 브로커, 캐시, 데이터베이스, 검색 엔진 등)은 compose 서비스로 그대로 띄우고, 컨테이너로 띄울 수 없는 AWS 관리형 서비스는 [AWS Emulator](https://docs.aws.amazon.com/emulator/latest/userguide/what-is-service.html)가 대신합니다.
 
-예제로는 Kafka와 Redis를 쓰는 Java 주문 서비스를 골랐습니다. Kafka와 Redis 자체가 목적은 아니며, compose 파일의 서비스만 바꾸면 PostgreSQL, MySQL, RabbitMQ, OpenSearch 같은 다른 오픈 소스 의존성에도 같은 구성을 쓸 수 있습니다.
+예제로는 Kafka와 Redis를 쓰는 Java 주문 서비스를 골랐습니다. Kafka와 Redis 자체가 목적은 아니며, compose 파일의 서비스만 바꾸면 PostgreSQL, MySQL, RabbitMQ, OpenSearch 같은 다른 오픈 소스 프로젝트에도 같은 구성을 쓸 수 있습니다.
 
 에이전트 런타임의 `capacityProviderConfiguration.operatingSystemConfiguration.linux.privilegeMode`를 `PRIVILEGED`로 지정하면 에이전트 컨테이너가 `docker run --privileged`와 같은 권한으로 실행되어, 에이전트가 자기 세션 안에서 컨테이너 엔진을 운영할 수 있습니다([개발자 안내서](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-instances-privilege-mode.html)). AWS 관리형 서비스는 AWS Emulator가 대신하므로 테스트에 AWS 계정의 실제 리소스가 필요 없습니다. 이 예제는 그 위에서 다음을 확인합니다.
 
 - `PRIVILEGED` 컨테이너 에이전트 안에서 dockerd 실행 (데이터는 capacity provider 볼륨, 유닉스 소켓만 사용)
-- 노트북에서 쓰는 compose 파일 그대로 오픈 소스 의존성(예제에서는 Kafka, Redis)과 AWS Emulator를 띄우고 Gradle로 JUnit 통합 테스트 실행
+- 노트북에서 쓰는 compose 파일 그대로 오픈 소스 프로젝트(예제에서는 Kafka, Redis)와 AWS Emulator를 띄우고 Gradle로 JUnit 통합 테스트 실행
 - 애플리케이션 코드 변경 없이(엔드포인트 설정만으로) DynamoDB, S3, SQS, STS 호출을 AWS Emulator로 보내기
 - `STANDARD` 모드에서는 dockerd가 시작되지 않는 것, `PRIVILEGED` 세션에 `STANDARD` 에이전트가 붙지 못하는 것
 - 미리 빌드한 이미지, Gradle 캐시, 볼륨 처리량, 인스턴스 유형(Graviton 포함)에 따른 콜드 스타트 차이와 여러 세션 동시 실행
 
 ## 왜 AWS Emulator가 필요한가
 
-오픈 소스 의존성은 컨테이너 이미지가 있어 compose로 띄우면 되지만, 애플리케이션이 호출하는 AWS 관리형 서비스(이 예제에서는 DynamoDB, S3, SQS)는 컨테이너로 띄울 수 없습니다. 통합 테스트에서 이 부분을 처리하는 방법은 보통 세 가지입니다.
+오픈 소스 프로젝트는 컨테이너 이미지가 있어 compose로 띄우면 되지만, 애플리케이션이 호출하는 AWS 관리형 서비스(이 예제에서는 DynamoDB, S3, SQS)는 컨테이너로 띄울 수 없습니다. 통합 테스트에서 이 부분을 처리하는 방법은 보통 세 가지입니다.
 
 - **실제 AWS 계정의 리소스를 쓰기**: 가장 정확하지만, 테스트 환경에 AWS 자격 증명이 들어가야 하고, 테스트마다 테이블·버킷·큐를 만들고 지워야 하며, 동시에 도는 테스트끼리 리소스 이름이 겹치지 않게 관리해야 합니다. 정리에 실패하면 비용과 잔여 리소스가 남습니다.
 - **목(mock)이나 서드파티 에뮬레이터 쓰기**: 빠르지만, 서비스가 실제로 돌려주는 오류와 동작을 직접 흉내 내야 하므로 실제 AWS와 어긋나기 쉽습니다.
@@ -25,7 +25,7 @@ Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에�
 - **자격 증명이 필요 없습니다.** 에뮬레이터는 시작할 때마다 그 실행에서만 유효한 키를 만듭니다. 테스트 컨테이너에는 이 키만 들어가고, 실제 AWS 자격 증명은 들어가지 않습니다.
 - **세션마다 깨끗한 상태로 시작합니다.** 에뮬레이터는 상태를 메모리에만 두므로, 세션을 새로 시작하면 빈 계정(`000000000000`)에서 시작합니다. 테스트가 리소스를 정리하지 않아도 되고, 동시에 실행한 세션끼리 서로 영향을 주지 않습니다.
 - **AWS와 같은 오류를 확인할 수 있습니다.** 이 예제의 테스트는 코드가 의존하는 `ConditionalCheckFailedException`, `ValidationException`, `NoSuchKey`, `QueueDoesNotExist`가 실제와 같은 형태로 오는지 확인합니다.
-- **compose 파일 하나로 어디서나 같습니다.** 노트북, CI, AgentCore 세션이 같은 compose 파일로 같은 스택을 띄웁니다. 에뮬레이터를 에이전트 이미지에 넣는 대신 compose 서비스로 두면, 에이전트 이미지는 Docker와 작은 드라이버로 남아 다른 프로젝트의 compose 파일도 실행할 수 있고, 에뮬레이터도 다른 의존성처럼 자기 네트워크 네임스페이스에서 실행됩니다.
+- **compose 파일 하나로 어디서나 같습니다.** 노트북, CI, AgentCore 세션이 같은 compose 파일로 같은 스택을 띄웁니다. 에뮬레이터를 에이전트 이미지에 넣는 대신 compose 서비스로 두면, 에이전트 이미지는 Docker와 작은 드라이버로 남아 다른 프로젝트의 compose 파일도 실행할 수 있고, 에뮬레이터도 다른 오픈 소스 프로젝트처럼 자기 네트워크 네임스페이스에서 실행됩니다.
 
 한계도 있습니다. AWS Emulator는 IAM 정책을 AWS와 같은 방식으로 평가하지 않으므로 권한 테스트에는 쓸 수 없고, 서비스와 기능에 따라 충실도가 다릅니다([Fidelity](https://docs.aws.amazon.com/emulator/latest/userguide/fidelity.html)). 에뮬레이터로 대부분의 통합 테스트를 돌리고, 권한과 에뮬레이터가 다루지 않는 동작은 실제 AWS 계정에서 작은 테스트 묶음으로 확인하는 구성을 권장합니다.
 
@@ -39,7 +39,7 @@ Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에�
 │   └── Dockerfile                # docker:dind + python3 + tini + app/ + compose/
 ├── app/                          # 테스트 대상 Java 17 서비스 (order-pipeline)와 JUnit 통합 테스트
 ├── compose/
-│   ├── docker-compose.yml        # 예제 의존성(Kafka, Redis), AWS Emulator, Gradle 테스트 러너
+│   ├── docker-compose.yml        # 예제 오픈 소스 프로젝트(Kafka, Redis), AWS Emulator, Gradle 테스트 러너
 │   ├── aws-emulator/Dockerfile   # AWS Emulator 이미지 (RPM, 멀티 스테이지)
 │   └── test-runner/Dockerfile    # Gradle 의존성 캐시를 넣은 테스트 러너 이미지
 ├── tests/                        # AWS 없이 실행하는 에이전트와 lab.py 테스트
@@ -127,7 +127,7 @@ python lab.py cleanup
 
 [보안 모델 문서](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-instances-security.html)에 따르면 Runtime Instances의 격리 단위는 세션이고, 세션 하나가 EC2 인스턴스 하나에 대응합니다. `PRIVILEGED` 세션에는 그 에이전트 하나만 실행되고, root 권한은 자기 인스턴스 안에서만 유효합니다. 다른 세션이나 AgentCore, 다른 계정에는 추가 권한이 생기지 않습니다.
 
-다만 그 인스턴스는 고객 계정과 VPC 안에 있습니다. 세션 안에서 도는 코드는 인스턴스에 있는 자격 증명을 읽고, VPC 안의 다른 리소스에 연결하고, NAT로 인터넷에 데이터를 보낼 수 있습니다. 위험은 다른 세션이 아니라 이 세 경로에서 생깁니다. 우리 팀이 작성한 코드만 실행한다면 위험이 작지만, 오염된 오픈 소스 의존성, AI 에이전트가 만든 코드, 외부 기여자의 PR처럼 모두 믿을 수 없는 코드가 섞이면 세 경로를 모두 막아야 합니다. 이 예제에서 root인 것은 `agent.py`와 dockerd뿐이고, 테스트 대상 코드(Gradle, JUnit)는 compose가 띄운 일반 컨테이너에서 uid 1000으로 실행됩니다.
+다만 그 인스턴스는 고객 계정과 VPC 안에 있습니다. 세션 안에서 도는 코드는 인스턴스에 있는 자격 증명을 읽고, VPC 안의 다른 리소스에 연결하고, NAT로 인터넷에 데이터를 보낼 수 있습니다. 위험은 다른 세션이 아니라 이 세 경로에서 생깁니다. 우리 팀이 작성한 코드만 실행한다면 위험이 작지만, 오염된 오픈 소스 라이브러리(Gradle 의존성), AI 에이전트가 만든 코드, 외부 기여자의 PR처럼 모두 믿을 수 없는 코드가 섞이면 세 경로를 모두 막아야 합니다. 이 예제에서 root인 것은 `agent.py`와 dockerd뿐이고, 테스트 대상 코드(Gradle, JUnit)는 compose가 띄운 일반 컨테이너에서 uid 1000으로 실행됩니다.
 
 ### 1. 자격 증명: 에이전트가 막습니다 (측정함)
 
@@ -163,7 +163,7 @@ python lab.py cleanup
 - **인바운드 경로가 없습니다.** 보안 그룹에 인바운드 규칙이 없고, Instances 에이전트에는 `InvokeAgentRuntime`으로만 닿습니다. dockerd는 TCP 리스너가 없고, compose 서비스는 포트를 게시하지 않습니다.
 - **제어 평면 권한**: `PRIVILEGED`를 설정할 수 있는 `CreateAgentRuntime`·`UpdateAgentRuntime`과, 에이전트와 같은 root 권한으로 셸 명령을 실행하는 `InvokeAgentRuntimeCommand`는 파이프라인 역할에만 허용하고, CloudTrail로 `privilegeMode` 변경을 감시하세요.
 - **세션 ID**: 끝난 세션 ID로 다시 호출하면 이전 세션의 볼륨이 돌아오므로, 신뢰할 수 없는 코드를 실행할 때는 실행마다 새 세션 ID를 쓰세요.
-- **의존성 이미지의 기본 설정**: 공개 이미지는 개발 편의를 위해 관리 포트를 열어 두는 경우가 있습니다. 예를 들어 `apache/kafka` 이미지는 기본으로 인증 없는 JMX를 모든 주소에 엽니다. 이 예제는 `KAFKA_JMX_OPTS=-Dcom.sun.management.jmxremote=false`로 끄고, 모든 의존성을 자기 네트워크 네임스페이스에서 실행합니다. 다른 의존성으로 바꿀 때도 같은 점을 확인하세요.
+- **오픈 소스 프로젝트 이미지의 기본 설정**: 공개 이미지는 개발 편의를 위해 관리 포트를 열어 두는 경우가 있습니다. 예를 들어 `apache/kafka` 이미지는 기본으로 인증 없는 JMX를 모든 주소에 엽니다. 이 예제는 `KAFKA_JMX_OPTS=-Dcom.sun.management.jmxremote=false`로 끄고, 모든 오픈 소스 프로젝트를 자기 네트워크 네임스페이스에서 실행합니다. 다른 오픈 소스 프로젝트로 바꿀 때도 같은 점을 확인하세요.
 - 테스트 컨테이너에는 에뮬레이터가 실행마다 만드는 키만 들어가고, `AWS_EC2_METADATA_DISABLED=true`로 SDK가 메타데이터 서비스에서 자격 증명을 찾지 않습니다. AWS Emulator는 IAM 정책을 AWS와 같은 방식으로 평가하지 않으므로 권한 테스트에는 쓰지 마세요.
 - **테스트 대상 코드가 쓰는 디렉터리**: 테스트 컨테이너는 볼륨의 프로젝트 사본(`/mnt/work/orders-it/app`)에 쓸 수 있습니다. 에이전트는 root로 그 사본을 다시 만들 때 이전 사본을 지운 뒤 복사하고, JUnit 결과는 심볼릭 링크나 FIFO가 아닌 일반 파일만 읽습니다.
 - **STS 계정 확인은 테스트 안에만 있습니다.** `EndToEndTest`는 에뮬레이터 계정이 아니면 실행을 거부하지만, 이 확인은 애플리케이션 코드(`Main`, `Aws`)에는 없습니다. 테스트 클래스를 추가할 때도 같은 확인을 거치게 하세요.
