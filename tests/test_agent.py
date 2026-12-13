@@ -89,20 +89,6 @@ def test_report_without_results_is_empty(server):
     assert body["result"]["totals"]["tests"] == 0
 
 
-def test_native_emulator_refused_in_compose_mode(server):
-    assert agent.MODE == "compose-emulator"
-    _, body = call(server, b'{"action": "emulator"}')
-    assert "host-emulator image" in body["result"]["error"]
-
-
-def test_up_in_host_mode_requires_native_emulator(server, monkeypatch):
-    monkeypatch.setattr(agent, "MODE", "host-emulator")
-    monkeypatch.setattr(agent, "engine_ready", lambda: True)
-    monkeypatch.setattr(agent, "stage", lambda: None)
-    _, body = call(server, b'{"action": "up"}')
-    assert "native AWS Emulator not running" in body["result"]["error"]
-
-
 @pytest.mark.parametrize("payload", [
     {"registry": "evil.example.com", "token": "x"},
     {"registry": "123456789012.dkr.ecr.ap-northeast-2.amazonaws.com.evil.com", "token": "x"},

@@ -8,8 +8,24 @@ Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에�
 - 노트북에서 쓰는 compose 파일 그대로 Kafka, Redis, AWS Emulator를 띄우고 Gradle로 JUnit 통합 테스트 실행
 - 애플리케이션 코드 변경 없이(엔드포인트 설정만으로) DynamoDB, S3, SQS, STS 호출을 AWS Emulator로 보내기
 - `STANDARD` 모드에서는 dockerd가 시작되지 않는 것, `PRIVILEGED` 세션에 `STANDARD` 에이전트가 붙지 못하는 것
-- AWS Emulator를 compose 서비스로 두는 배치와 에이전트 안의 네이티브 프로세스로 두는 배치
 - 미리 빌드한 이미지, Gradle 캐시, 볼륨 처리량, 인스턴스 유형(Graviton 포함)에 따른 콜드 스타트 차이와 여러 세션 동시 실행
+
+## 왜 AWS Emulator가 필요한가
+
+Kafka와 Redis는 컨테이너 이미지가 있어 compose로 띄우면 되지만, 애플리케이션이 호출하는 AWS 관리형 서비스(이 예제에서는 DynamoDB, S3, SQS)는 컨테이너로 띄울 수 없습니다. 통합 테스트에서 이 부분을 처리하는 방법은 보통 세 가지입니다.
+
+- **실제 AWS 계정의 리소스를 쓰기**: 가장 정확하지만, 테스트 환경에 AWS 자격 증명이 들어가야 하고, 테스트마다 테이블·버킷·큐를 만들고 지워야 하며, 동시에 도는 테스트끼리 리소스 이름이 겹치지 않게 관리해야 합니다. 정리에 실패하면 비용과 잔여 리소스가 남습니다.
+- **목(mock)이나 서드파티 에뮬레이터 쓰기**: 빠르지만, 서비스가 실제로 돌려주는 오류와 동작을 직접 흉내 내야 하므로 실제 AWS와 어긋나기 쉽습니다.
+- **AWS Emulator 쓰기**: AWS API를 로컬에서 제공하는 AWS의 에뮬레이터입니다. AWS SDK와 CLI는 엔드포인트만 바꾸면 코드 변경 없이 에뮬레이터를 호출하고, 에뮬레이터는 구현한 API에 대해 AWS와 같은 결과와 같은 오류를 돌려주는 것을 목표로 합니다.
+
+이 예제가 AWS Emulator를 compose 서비스로 쓰는 이유는 다음과 같습니다.
+
+- **자격 증명이 필요 없습니다.** 에뮬레이터는 시작할 때마다 그 실행에서만 유효한 키를 만듭니다. 테스트 컨테이너에는 이 키만 들어가고, 실제 AWS 자격 증명은 들어가지 않습니다.
+- **세션마다 깨끗한 상태로 시작합니다.** 에뮬레이터는 상태를 메모리에만 두므로, 세션을 새로 시작하면 빈 계정(`000000000000`)에서 시작합니다. 테스트가 리소스를 정리하지 않아도 되고, 동시에 실행한 세션끼리 서로 영향을 주지 않습니다.
+- **AWS와 같은 오류를 확인할 수 있습니다.** 이 예제의 테스트는 코드가 의존하는 `ConditionalCheckFailedException`, `ValidationException`, `NoSuchKey`, `QueueDoesNotExist`가 실제와 같은 형태로 오는지 확인합니다.
+- **compose 파일 하나로 어디서나 같습니다.** 노트북, CI, AgentCore 세션이 같은 compose 파일로 같은 스택을 띄웁니다. 에뮬레이터를 에이전트 이미지에 넣는 대신 compose 서비스로 두면, 에이전트 이미지는 Docker와 작은 드라이버로 남아 다른 프로젝트의 compose 파일도 실행할 수 있고, 에뮬레이터도 다른 의존성처럼 자기 네트워크 네임스페이스에서 실행됩니다.
+
+한계도 있습니다. AWS Emulator는 IAM 정책을 AWS와 같은 방식으로 평가하지 않으므로 권한 테스트에는 쓸 수 없고, 서비스와 기능에 따라 충실도가 다릅니다([Fidelity](https://docs.aws.amazon.com/emulator/latest/userguide/fidelity.html)). 에뮬레이터로 대부분의 통합 테스트를 돌리고, 권한과 에뮬레이터가 다루지 않는 동작은 실제 AWS 계정에서 작은 테스트 묶음으로 확인하는 구성을 권장합니다.
 
 ## 구성
 
@@ -18,12 +34,10 @@ Amazon Bedrock AgentCore Runtime Instances의 `PRIVILEGED` 권한 모드로 에�
 ├── lab.py                        # setup / images / runtimes / capacity / scenario / invoke / cleanup
 ├── agent/
 │   ├── agent.py                  # 프로브 에이전트 (GET /ping, POST /invocations): dockerd와 compose 스택을 다룸
-│   ├── Dockerfile                # docker:dind + python3 + tini + app/ + compose/
-│   └── Dockerfile.host-emulator  # Amazon Linux 2023 + Docker 정적 바이너리 + AWS Emulator RPM (네이티브 배치)
+│   └── Dockerfile                # docker:dind + python3 + tini + app/ + compose/
 ├── app/                          # 테스트 대상 Java 17 서비스 (order-pipeline)와 JUnit 통합 테스트
 ├── compose/
 │   ├── docker-compose.yml        # Kafka, Redis, AWS Emulator, Gradle 테스트 러너
-│   ├── docker-compose.host-emulator.yml  # AWS Emulator를 에이전트의 네이티브 프로세스로 쓰는 배치
 │   ├── aws-emulator/Dockerfile   # AWS Emulator 이미지 (RPM, 멀티 스테이지)
 │   └── test-runner/Dockerfile    # Gradle 의존성 캐시를 넣은 테스트 러너 이미지
 ├── tests/                        # AWS 없이 실행하는 에이전트와 lab.py 테스트
@@ -48,6 +62,8 @@ InvokeAgentRuntime / InvokeAgentRuntimeCommand (runtimeSessionId = S)
 테스트 대상 `order-pipeline`은 `POST /orders` 요청을 받아 Redis로 멱등성 키를 확인하고, DynamoDB에 주문을, S3에 영수증을 쓰고, Kafka에 `OrderPlaced` 이벤트를 발행합니다. 같은 프로세스의 워커가 이벤트를 소비해 DynamoDB 상태를 조건부 업데이트로 `FULFILLED`로 바꾸고, SQS로 알림을 보내고, Redis 캐시를 갱신합니다. 통합 테스트(`app/src/test`)는 전체 흐름, 멱등성, Kafka 재전송 시 중복 알림 방지, 동시 주문 25건, 입력 검증, AWS 오류 형태(`ConditionalCheckFailedException`, `ValidationException`, `NoSuchKey`, `QueueDoesNotExist`)를 확인합니다. 테스트는 `AWS_ENDPOINT_URL`이 설정되어 있고 STS가 에뮬레이터 계정 `000000000000`을 돌려줄 때만 실행되므로, 설정이 잘못되어도 실제 AWS 계정에 리소스를 만들지 않습니다.
 
 `agent.py`는 정해진 동작(`diag`, `engine`, `emulator`, `registry_login`, `up`, `test`, `job`, `report`, `ps`, `logs`, `engine_log`, `down`)만 받고, 페이로드의 명령 문자열을 실행하지 않습니다. 서비스 이름, 작업 이름, 레지스트리 주소, 이미지 URI는 정해진 형식만 받아들입니다.
+
+`agent.py`는 AI 에이전트가 아니라 테스트 하네스입니다. AgentCore Runtime이 실행하는 컨테이너를 "에이전트"라고 부르기 때문에 이름이 이렇게 붙었을 뿐, 모델을 호출하지 않고 정해진 동작을 정해진 순서로 실행합니다. AI 코딩 에이전트는 이 환경을 그대로 자기 QA에 쓸 수 있습니다. 예를 들어 코드를 고친 뒤 `up`, `test`, `report` 동작을 도구로 호출해 통합 테스트를 돌리고, 결과를 읽어 다시 고치는 흐름입니다. 정해진 동작만 열어 두면 `PRIVILEGED` 세션에서도 에이전트가 할 수 있는 일이 제한되고, 더 자유로운 탐색이 필요하면 `InvokeAgentRuntimeCommand`로 세션 안에서 셸 명령을 실행할 수도 있습니다. 이 경우 에이전트가 인스턴스의 root 권한을 가지므로 아래 보안 참고를 함께 검토하세요.
 
 ## 사전 준비
 
@@ -76,13 +92,12 @@ pip install -r requirements.txt
 python lab.py --region ap-northeast-2 setup
 #   기존 네트워크를 쓰려면: setup --subnets subnet-aaa,subnet-bbb --security-group sg-ccc (인바운드 규칙 없는 보안 그룹)
 
-python lab.py images      # agent, agent_hostemu, aws_emulator, test_runner 이미지를 빌드해 ECR에 올림
-python lab.py runtimes    # compose (PRIVILEGED), standard (STANDARD), hostemu (PRIVILEGED)
+python lab.py images      # agent, aws_emulator, test_runner 이미지를 빌드해 ECR에 올림
+python lab.py runtimes    # compose (PRIVILEGED), standard (STANDARD)
 
 python lab.py scenario standard                  # STANDARD에서는 dockerd가 시작되지 않음
 python lab.py scenario compose                   # 세션 안에서 에뮬레이터 이미지를 빌드해 compose up, 테스트 2회
 python lab.py scenario compose --prebuilt        # 미리 빌드한 에뮬레이터·테스트 러너 이미지를 받아서 사용
-python lab.py scenario host-emulator             # AWS Emulator를 에이전트의 네이티브 프로세스로 실행
 python lab.py scenario scale --sessions 5 --prebuilt   # 새 세션 5개를 동시에
 
 # 다른 인스턴스 유형이나 볼륨 처리량: capacity provider는 만든 뒤 바꿀 수 없으므로 새로 만들어 런타임을 붙입니다

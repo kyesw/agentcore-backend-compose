@@ -6,8 +6,8 @@ runs the Java service's JUnit tests against them. Everything this script creates
 .lab_data/<region>/state.json (LAB_DIR overrides the directory) and removed by `cleanup`.
 
     python lab.py setup  --region ap-northeast-2        # VPC with NAT (or --subnets/--security-group), IAM, ECR, capacity provider
-    python lab.py images                                # agent, host-emulator agent, AWS Emulator, test runner (amd64 + arm64)
-    python lab.py runtimes                              # compose (PRIVILEGED), standard (STANDARD), hostemu (PRIVILEGED)
+    python lab.py images                                # agent, AWS Emulator, test runner (amd64 + arm64)
+    python lab.py runtimes                              # compose (PRIVILEGED), standard (STANDARD)
     python lab.py scenario compose                      # one session: engine, compose up (emulator built in session), tests x2
     python lab.py scenario scale --sessions 5 --prebuilt
     python lab.py capacity --instance-type m8g.xlarge   # another capacity provider + runtime (Graviton, faster volume, ...)
@@ -220,7 +220,6 @@ def setup(a):
 
 IMAGES = {  # kind: (Dockerfile, build context)
     "agent": ("agent/Dockerfile", "."),
-    "agent_hostemu": ("agent/Dockerfile.host-emulator", "."),
     "aws_emulator": ("compose/aws-emulator/Dockerfile", "compose/aws-emulator"),
     "test_runner": ("compose/test-runner/Dockerfile", "."),
 }
@@ -278,8 +277,6 @@ def runtimes(_a):
         sys.exit("no agent image: run images first")
     put_runtime(st, ctl, "compose", imgs["agent"], "main", "PRIVILEGED")
     put_runtime(st, ctl, "standard", imgs["agent"], "main", "STANDARD")
-    if "agent_hostemu" in imgs:
-        put_runtime(st, ctl, "hostemu", imgs["agent_hostemu"], "main", "PRIVILEGED")
 
 
 def capacity(a):
@@ -395,7 +392,7 @@ def pull_token(st):
 # ---------------------------------------------------------------- scenarios
 
 
-def flow(st, rt, session, *, prebuilt=False, native_emulator=False, test_runs=1, every=1, t0=None, keep=False):
+def flow(st, rt, session, *, prebuilt=False, test_runs=1, every=1, t0=None, keep=False):
     """One PRIVILEGED session from the first invocation to `down`. Times in `at_*` are offsets from t0."""
     t0 = t0 or time.monotonic()
     at = lambda: round(time.monotonic() - t0, 1)  # noqa: E731
@@ -407,8 +404,6 @@ def flow(st, rt, session, *, prebuilt=False, native_emulator=False, test_runs=1,
         p["engine"] = {k: e.get(k) for k in ("ready", "wait_sec", "Driver", "imds", "listeners", "log_tail")}
         if not e.get("ready"):
             return p
-        if native_emulator:
-            p["emulator"] = call(st, rt, "emulator", session)["result"]
         extra = {}
         if prebuilt:
             reg, token = pull_token(st)
@@ -447,10 +442,10 @@ def scenario(a):
         res["standard"] = {"first_invoke_sec": d["client_sec"], "diag": d["result"], "engine": call(st, "standard", "engine", s)["result"]}
         say("standard engine ready:", res["standard"]["engine"].get("ready"))
         end_session(st, s)
-    elif a.name in ("compose", "host-emulator"):
-        rt = a.runtime or ("hostemu" if a.name == "host-emulator" else "compose")
+    elif a.name == "compose":
+        rt = a.runtime or "compose"
         s = a.session or new_session(a.name)
-        res["run"] = flow(st, rt, s, prebuilt=a.prebuilt, native_emulator=a.name == "host-emulator", test_runs=2, every=a.poll, keep=True)
+        res["run"] = flow(st, rt, s, prebuilt=a.prebuilt, test_runs=2, every=a.poll, keep=True)
         try:  # documented: a STANDARD agent cannot join a privileged session
             call(st, "standard", "diag", s)
             res["standard_joins_privileged_session"] = "accepted (unexpected)"
@@ -587,13 +582,13 @@ def main():
     c.add_argument("--throughput", type=int, help="gp3 throughput of the work volume in MiB/s (default 125)")
     c.add_argument("--iops", type=int, default=6000, help="gp3 IOPS when --throughput is set")
     sc = sub.add_parser("scenario")
-    sc.add_argument("name", choices=["standard", "compose", "host-emulator", "scale"])
-    sc.add_argument("--runtime", help="runtime key from state.json (default: compose, or hostemu)")
+    sc.add_argument("name", choices=["standard", "compose", "scale"])
+    sc.add_argument("--runtime", help="runtime key from state.json (default: compose)")
     sc.add_argument("--prebuilt", action="store_true", help="pull the prebuilt AWS Emulator and test-runner images instead of building")
     sc.add_argument("--sessions", type=int, default=5, help="scale: simultaneous sessions")
     sc.add_argument("--poll", type=float, default=1.0, help="seconds between job status checks")
-    sc.add_argument("--session", help="compose/host-emulator: reuse this session id (an ended session brings back its volume)")
-    sc.add_argument("--keep", action="store_true", help="compose/host-emulator: do not end the session")
+    sc.add_argument("--session", help="compose: reuse this session id (an ended session brings back its volume)")
+    sc.add_argument("--keep", action="store_true", help="compose: do not end the session")
     i = sub.add_parser("invoke")
     i.add_argument("runtime")
     i.add_argument("action")

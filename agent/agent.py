@@ -16,12 +16,10 @@ import os
 import platform
 import re
 import shutil
-import ssl
 import subprocess
 import threading
 import time
 import traceback
-import urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -32,12 +30,6 @@ DATA_ROOT = os.path.join(WORK, "docker")
 SOCK = "/var/run/docker.sock"
 SERVICES = ("kafka", "redis", "aws-emulator", "tests")
 PROJECT = "orders-it"
-# compose-emulator: AWS Emulator is a compose service (default image). host-emulator: it is a native process in this
-# container, next to dockerd, and compose runs only Kafka, Redis and the test runner (Dockerfile.host-emulator).
-MODE = os.environ.get("LAB_MODE", "compose-emulator")
-EMU_HOME = os.path.join(WORK, "emu")
-EMU_PORT = 9297
-EMU: dict = {}
 ECR_REGISTRY = re.compile(r"^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com$")
 IMAGES: dict = {}  # EMU_IMAGE / TEST_RUNNER_IMAGE for compose, set by up {"prebuilt": {...}} after registry_login
 JOBS: dict[str, dict] = {}
@@ -67,74 +59,11 @@ def read(path, limit=4000):
 def compose_env():
     arch = {"x86_64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine(), "x86_64")
     return {**os.environ, "EMU_RPM_ARCH": arch, "APP_DIR": os.path.join(RUN, "app"), "DOCKER_HOST": f"unix://{SOCK}",
-            "EMU_FILES": os.path.join(EMU_HOME, ".aws", "emulator"), **{k: v for k, v in IMAGES.items() if not k.startswith("_")}}
+            **{k: v for k, v in IMAGES.items() if not k.startswith("_")}}
 
 
 def compose(*args):
-    name = "docker-compose.host-emulator.yml" if MODE == "host-emulator" else "docker-compose.yml"
-    return ["docker", "compose", "-p", PROJECT, "-f", os.path.join(RUN, "compose", name), *args]
-
-
-def emu_files():
-    return os.path.join(EMU_HOME, ".aws", "emulator", str(EMU_PORT))
-
-
-def emulator_healthy():
-    ca = os.path.join(emu_files(), "ca.pem")
-    if not os.path.exists(ca):
-        return False
-    try:
-        ctx = ssl.create_default_context(cafile=ca)
-        with urllib.request.urlopen(f"https://127.0.0.1:{EMU_PORT}/__admin/health", context=ctx, timeout=2) as r:
-            return r.status == 200 and os.path.exists(os.path.join(emu_files(), "truststore.p12"))
-    except (OSError, ssl.SSLError):
-        return False
-
-
-def emulator_rss_mib():
-    p = EMU.get("proc")
-    if not p or p.poll() is not None:
-        return None
-    for ln in read(f"/proc/{p.pid}/status", 20000).splitlines():
-        if ln.startswith("VmRSS:"):
-            return round(int(ln.split()[1]) / 1024, 1)
-    return None
-
-
-def emulator(_req):
-    """Start AWS Emulator as a native process (host-emulator mode), loopback only, and wait for its health route."""
-    if MODE != "host-emulator":
-        return {"error": "this image runs AWS Emulator as a compose service; emulator is for the host-emulator image"}
-    with LOCK:
-        already = bool(EMU.get("proc") and EMU["proc"].poll() is None)
-        if not already:
-            os.makedirs(EMU_HOME, exist_ok=True)
-            log = open(os.path.join(WORK, "aws-emulator.log"), "ab")
-            EMU["proc"] = subprocess.Popen(["aws-emulator", "-p", str(EMU_PORT), "--telemetry", "off", "--idle-timeout", "3600"],
-                                           stdout=log, stderr=subprocess.STDOUT, env={**os.environ, "HOME": EMU_HOME},
-                                           start_new_session=True)
-            EMU["started"] = time.monotonic()
-    t = time.monotonic()
-    while time.monotonic() - t < 60:
-        if emulator_healthy():
-            return {"ready": True, "already_running": already,
-                    "start_sec": None if already else round(time.monotonic() - EMU["started"], 2), "pid": EMU["proc"].pid,
-                    "rss_mib": emulator_rss_mib(), "version": sh(["aws-emulator", "-v"])["out"].strip().splitlines()[:1],
-                    "listeners": listeners()}
-        if EMU["proc"].poll() is not None:
-            break
-        time.sleep(0.2)
-    return {"ready": False, "exit": EMU["proc"].poll(), "log_tail": read(os.path.join(WORK, "aws-emulator.log"), 200000)[-2000:]}
-
-
-def stop_emulator():
-    p = EMU.get("proc")
-    if p and p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(15)
-        except subprocess.TimeoutExpired:
-            p.kill()
+    return ["docker", "compose", "-p", PROJECT, "-f", os.path.join(RUN, "compose", "docker-compose.yml"), *args]
 
 
 # ---------------------------------------------------------------- actions
@@ -156,8 +85,7 @@ def diag(_req):
         "devices": sorted(os.listdir("/dev"))[:60],
         "versions": {"docker": sh(["docker", "--version"])["out"].strip(), "compose": sh(["docker", "compose", "version"])["out"].strip(),
                      "dockerd": sh(["dockerd", "--version"])["out"].strip()},
-        "dockerd_running": engine_ready(), "mode": MODE,
-        "aws_emulator": {"installed": shutil.which("aws-emulator") is not None, "healthy": emulator_healthy(), "rss_mib": emulator_rss_mib()},
+        "dockerd_running": engine_ready(),
     }
 
 
@@ -302,19 +230,12 @@ def up(req):
             IMAGES.pop(k, None)
         IMAGES.update({k: v for k, v in chosen.items()})
     stage()
-    if chosen and MODE != "host-emulator":
+    if chosen:
         # Everything is pulled (compose pulls services in parallel), nothing is built, then one up --wait.
         return run_steps("up", [
             ("pull", compose("--profile", "test", "pull", "kafka", "redis", "aws-emulator", "tests"), 900),
             ("up_wait", compose("up", "-d", "--wait", "--no-build", "kafka", "redis", "aws-emulator"), 600),
             ("emulator_version", compose("exec", "-T", "aws-emulator", "aws-emulator", "-v"), 60),
-        ])
-    if MODE == "host-emulator":
-        if not emulator_healthy():
-            return {"error": "native AWS Emulator not running; call emulator first"}
-        return run_steps("up", [
-            ("pull", compose("--profile", "test", "pull", "kafka", "redis", "tests"), 900),
-            ("up_wait", compose("up", "-d", "--wait", "kafka", "redis"), 600),
         ])
     return run_steps("up", [
         ("pull", compose("--profile", "test", "pull", "--ignore-buildable", "kafka", "redis", "tests"), 900),
@@ -332,7 +253,6 @@ def test(_req):
 
 
 def down(_req):
-    stop_emulator()  # the emulator keeps state only in memory: stopping it is the reset
     return run_steps("down", [("down", compose("--profile", "test", "down", "-v", "--remove-orphans"), 300)])
 
 
@@ -377,14 +297,11 @@ def ps(_req):
     return {"containers": [{k: x.get(k) for k in ("Service", "State", "Health", "Image")} for x in rows],
             "stats": [{k: s.get(k) for k in ("Name", "CPUPerc", "MemUsage")} for s in map(json.loads, filter(None, stats["out"].splitlines()))],
             "images": sh(["docker", "images", "--format", "{{.Repository}}:{{.Tag}} {{.Size}}"])["out"].splitlines(),
-            "df": sh(["docker", "system", "df"])["out"], "listeners": listeners(),
-            "native_emulator": {"healthy": emulator_healthy(), "rss_mib": emulator_rss_mib()} if MODE == "host-emulator" else None}
+            "df": sh(["docker", "system", "df"])["out"], "listeners": listeners()}
 
 
 def logs(req):
     svc = req.get("service")
-    if svc == "aws-emulator" and MODE == "host-emulator":
-        return {"service": svc, "log": read(os.path.join(WORK, "aws-emulator.log"), 400000)[-5000:]}
     if svc not in SERVICES:
         return {"error": f"service must be one of {list(SERVICES)}"}
     return {"service": svc, "log": sh(compose("logs", "--no-color", "--tail", "80", svc), env=compose_env())["out"][-5000:]}
@@ -394,7 +311,7 @@ def engine_log(_req):
     return {"log_tail": read(os.path.join(WORK, "dockerd.log"), 400000)[-4000:]}
 
 
-ACTIONS = {"diag": diag, "engine": engine, "emulator": emulator, "registry_login": registry_login, "up": up, "test": test, "down": down, "job": job, "report": report, "ps": ps,
+ACTIONS = {"diag": diag, "engine": engine, "registry_login": registry_login, "up": up, "test": test, "down": down, "job": job, "report": report, "ps": ps,
            "logs": logs, "engine_log": engine_log}
 
 
